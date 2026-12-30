@@ -15,8 +15,9 @@ A step-by-step guide to building the **first domain controller in a new forest**
 9. [Apply security basics](#9-apply-security-basics)
 10. [Join a client to the domain](#10-join-a-client-to-the-domain)
 11. [Configure a backup (additional) domain controller](#11-configure-a-backup-additional-domain-controller)
-12. [Back up the domain controller](#12-back-up-the-domain-controller)
-13. [Troubleshooting](#13-troubleshooting)
+12. [Add the DHCP Server role](#12-add-the-dhcp-server-role)
+13. [Back up the domain controller](#13-back-up-the-domain-controller)
+14. [Troubleshooting](#14-troubleshooting)
 
 ## 1. Lab values
 
@@ -304,7 +305,7 @@ Add-DnsServerForwarder -IPAddress 1.1.1.1, 9.9.9.9
 
 **GUI:** edit the preferred and alternate DNS servers in each adapter's IPv4 properties, then add forwarders on `DC02` as in section 7.
 
-Also give clients **both** DNS servers (`192.168.10.10` and `192.168.10.11`), usually through DHCP option 006.
+Also give clients **both** DNS servers (`192.168.10.10` and `192.168.10.11`), usually through DHCP option 006 (see section 12).
 
 ### 11.4 Verify replication
 
@@ -320,7 +321,109 @@ Replication should show no failures. FSMO roles stay on `DC01` unless you move t
 
 **GUI:** in *Active Directory Users and Computers*, confirm both servers are in *Domain Controllers*. In *Active Directory Sites and Services*, expand a server's *NTDS Settings* to view its replication connections.
 
-## 12. Back up the domain controller
+## 12. Add the DHCP Server role
+
+This installs DHCP on `DC01`, with optional failover to `DC02`.
+
+> **Warning:** disable any other DHCP server on the subnet (such as the router's) before activating the scope.
+
+### 12.1 Install and authorize
+
+```powershell
+Install-WindowsFeature DHCP -IncludeManagementTools
+Add-DhcpServerSecurityGroup
+Restart-Service DHCPServer
+Add-DhcpServerInDC -DnsName "DC01.corp.example.com" -IPAddress 192.168.10.10
+
+# Clear the Server Manager "configuration required" flag
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\ServerManager\Roles\12" -Name ConfigurationState -Value 2
+```
+
+**GUI:**
+
+1. Server Manager → *Manage* → *Add Roles and Features* → check *DHCP Server* → *Install*.
+2. Click the notification flag → *Complete DHCP configuration*.
+3. Authorize with a domain (Enterprise Admin) account → *Commit*.
+
+### 12.2 Create the scope
+
+```powershell
+Add-DhcpServerv4Scope -Name "LAN" -StartRange 192.168.10.100 `
+    -EndRange 192.168.10.200 -SubnetMask 255.255.255.0 -State Active
+
+Set-DhcpServerv4OptionValue -ScopeId 192.168.10.0 -Router 192.168.10.1 `
+    -DnsServer 192.168.10.10, 192.168.10.11 -DnsDomain "corp.example.com"
+```
+
+If you skipped section 11, list only `192.168.10.10` as the DNS server.
+
+**GUI:**
+
+1. *Tools* → *DHCP* → expand `DC01` → right-click *IPv4* → *New Scope*.
+2. Name it `LAN`, with range `192.168.10.100` to `192.168.10.200` and mask `255.255.255.0`.
+3. Accept or adjust the lease duration, then choose to configure options now.
+4. Set the router to `192.168.10.1`, the domain to `corp.example.com` and the DNS servers to both DCs.
+5. Activate the scope.
+
+### 12.3 Secure DNS dynamic updates
+
+When DHCP runs on a DC, use a dedicated, unprivileged account for DNS registrations.
+
+```powershell
+New-ADUser -Name "svc-dhcpdns" -Path "OU=Users,OU=Corp,DC=corp,DC=example,DC=com" `
+    -AccountPassword (Read-Host -AsSecureString "Password") `
+    -PasswordNeverExpires $true -Enabled $true
+
+Set-DhcpServerDnsCredential -Credential (Get-Credential "CORP\svc-dhcpdns")
+```
+
+**GUI:** create the user in *Active Directory Users and Computers*. Then in *DHCP*, right-click *IPv4* → *Properties* → *Advanced* → *Credentials*.
+
+### 12.4 Configure failover (optional)
+
+On `DC02`, install and authorize DHCP:
+
+```powershell
+Install-WindowsFeature DHCP -IncludeManagementTools
+Add-DhcpServerSecurityGroup
+Restart-Service DHCPServer
+Add-DhcpServerInDC -DnsName "DC02.corp.example.com" -IPAddress 192.168.10.11
+Set-DhcpServerDnsCredential -Credential (Get-Credential "CORP\svc-dhcpdns")
+```
+
+Then run this on `DC01`:
+
+```powershell
+Add-DhcpServerv4Failover -Name "DC01-DC02" -PartnerServer "DC02.corp.example.com" `
+    -ScopeId 192.168.10.0 -LoadBalancePercent 50 `
+    -SharedSecret (Read-Host "Shared secret")
+```
+
+**GUI:** install the role on `DC02` as above. On `DC01`, in *DHCP*, right-click the scope → *Configure Failover* and follow the wizard.
+
+Later scope changes are not copied automatically. Run `Invoke-DhcpServerv4FailoverReplication` on the server where you made the change.
+
+### 12.5 Verify
+
+On a client, switch to automatic addressing and renew the lease:
+
+```powershell
+Set-NetIPInterface -InterfaceAlias "Ethernet" -Dhcp Enabled
+Set-DnsClientServerAddress -InterfaceAlias "Ethernet" -ResetServerAddresses
+ipconfig /renew
+ipconfig /all
+```
+
+On `DC01`:
+
+```powershell
+Get-DhcpServerInDC
+Get-DhcpServerv4Lease -ScopeId 192.168.10.0
+```
+
+**GUI:** set the client's IPv4 properties to obtain addresses automatically. In *DHCP*, check *Address Leases* under the scope.
+
+## 13. Back up the domain controller
 
 Back up the system state to a separate volume (here `E:`):
 
@@ -339,7 +442,7 @@ Schedule this regularly and test restores in an isolated environment.
 
 A second DC is not a substitute for backups, because deletions and corruption can replicate.
 
-## 13. Troubleshooting
+## 14. Troubleshooting
 
 | Symptom | Check |
 |---|---|
